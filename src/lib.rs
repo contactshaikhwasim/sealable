@@ -127,6 +127,117 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Ok(Zeroizing::new(plaintext))
     }
 
+    /// Re-seal a value with a new passphrase, preserving other recipients when present.
+    pub fn rotate_passphrase(
+        old_passphrase: &str,
+        new_passphrase: &str,
+        sealed: &str,
+    ) -> Result<String, Error> {
+        let payload = E::decode(sealed)?;
+        let version = *payload
+            .first()
+            .ok_or_else(|| Error::InvalidFormat("empty payload".into()))?;
+
+        match version {
+            1 => {
+                let plaintext = Self::decrypt(old_passphrase, sealed)?;
+                Self::encrypt(new_passphrase, &plaintext)
+            }
+            2 => {
+                // Verify the encrypted data before modifying recipient key wraps.
+                let _plaintext = Self::decrypt(old_passphrase, sealed)?;
+                Self::rotate_multi_passphrase(old_passphrase, new_passphrase, &payload)
+            }
+            other => Err(Error::UnsupportedVersion(other)),
+        }
+    }
+
+    fn rotate_multi_passphrase(
+        old_passphrase: &str,
+        new_passphrase: &str,
+        payload: &[u8],
+    ) -> Result<String, Error> {
+        if payload.len() < 5 {
+            return Err(Error::InvalidFormat(
+                "multi-recipient header too short".into(),
+            ));
+        }
+
+        let recipient_count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+        if recipient_count == 0 {
+            return Err(Error::InvalidFormat("no recipient entries".into()));
+        }
+
+        let mut offset = 5usize;
+        let mut replaced = false;
+        let mut entries = Vec::with_capacity(recipient_count);
+        for _ in 0..recipient_count {
+            if payload.len() < offset + 4 {
+                return Err(Error::InvalidFormat(
+                    "recipient entry length missing".into(),
+                ));
+            }
+            let entry_len =
+                u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+
+            if entry_len < K::SALT_LEN + C::NONCE_LEN || payload.len() < offset + entry_len {
+                return Err(Error::InvalidFormat("recipient entry is truncated".into()));
+            }
+
+            let entry = &payload[offset..offset + entry_len];
+            offset += entry_len;
+            let salt = &entry[..K::SALT_LEN];
+            let nonce_end = K::SALT_LEN + C::NONCE_LEN;
+            let wrapping_nonce = &entry[K::SALT_LEN..nonce_end];
+            let wrapped_key = &entry[nonce_end..];
+
+            let recipient_key = K::derive(old_passphrase, salt)?;
+            match C::decrypt(&recipient_key, wrapping_nonce, wrapped_key) {
+                Ok(unwrapped) if unwrapped.len() == K::KEY_LEN => {
+                    let data_key = Zeroizing::new(unwrapped);
+                    let new_salt = K::generate_salt();
+                    let new_recipient_key = K::derive(new_passphrase, &new_salt)?;
+                    let new_nonce = C::generate_nonce();
+                    let new_wrapped_key = C::encrypt(&new_recipient_key, &new_nonce, &data_key)?;
+
+                    let new_entry_len = new_salt.len() + new_nonce.len() + new_wrapped_key.len();
+                    let mut new_entry = Vec::with_capacity(4 + new_entry_len);
+                    new_entry.extend_from_slice(&(new_entry_len as u32).to_le_bytes());
+                    new_entry.extend_from_slice(&new_salt);
+                    new_entry.extend_from_slice(&new_nonce);
+                    new_entry.extend_from_slice(&new_wrapped_key);
+                    entries.push(new_entry);
+                    replaced = true;
+                }
+                _ => {
+                    let mut preserved_entry = Vec::with_capacity(4 + entry_len);
+                    preserved_entry.extend_from_slice(&(entry_len as u32).to_le_bytes());
+                    preserved_entry.extend_from_slice(entry);
+                    entries.push(preserved_entry);
+                }
+            }
+        }
+
+        if !replaced {
+            return Err(Error::Crypto(
+                "passphrase did not match any recipient".into(),
+            ));
+        }
+        if payload.len() < offset + C::NONCE_LEN {
+            return Err(Error::InvalidFormat("encrypted data is truncated".into()));
+        }
+
+        let mut rotated_payload = Vec::with_capacity(payload.len());
+        rotated_payload.push(2u8);
+        rotated_payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            rotated_payload.extend_from_slice(&entry);
+        }
+        rotated_payload.extend_from_slice(&payload[offset..]);
+        E::encode(&rotated_payload)
+    }
+
     fn decrypt_multi(passphrase: &str, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
         if payload.len() < 1 + 4 {
             return Err(Error::InvalidFormat(
@@ -215,5 +326,39 @@ mod tests {
         let sealed = DefaultSealedBox::encrypt("password", b"legacy secret").unwrap();
         let plaintext = DefaultSealedBox::decrypt("password", &sealed).unwrap();
         assert_eq!(&*plaintext, b"legacy secret");
+    }
+
+    #[test]
+    fn rotates_single_passphrase() {
+        let sealed = DefaultSealedBox::encrypt("old password", b"rotate me").unwrap();
+        let rotated =
+            DefaultSealedBox::rotate_passphrase("old password", "new password", &sealed).unwrap();
+
+        let plaintext = DefaultSealedBox::decrypt("new password", &rotated).unwrap();
+        assert_eq!(&*plaintext, b"rotate me");
+        assert!(DefaultSealedBox::decrypt("old password", &rotated).is_err());
+    }
+
+    #[test]
+    fn rotation_rejects_an_incorrect_old_passphrase() {
+        let sealed = DefaultSealedBox::encrypt("correct", b"secret").unwrap();
+        assert!(DefaultSealedBox::rotate_passphrase("incorrect", "new", &sealed).is_err());
+    }
+
+    #[test]
+    fn rotates_one_multi_recipient_passphrase_and_preserves_others() {
+        let sealed =
+            DefaultSealedBox::encrypt_for_recipients(&["alice", "bob"], b"shared secret").unwrap();
+        let rotated = DefaultSealedBox::rotate_passphrase("alice", "alice-new", &sealed).unwrap();
+
+        assert!(DefaultSealedBox::decrypt("alice", &rotated).is_err());
+        assert_eq!(
+            &*DefaultSealedBox::decrypt("alice-new", &rotated).unwrap(),
+            b"shared secret"
+        );
+        assert_eq!(
+            &*DefaultSealedBox::decrypt("bob", &rotated).unwrap(),
+            b"shared secret"
+        );
     }
 }

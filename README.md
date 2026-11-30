@@ -100,6 +100,24 @@ plaintext is encrypted once with a random data key.
 
 ---
 
+## Passphrase rotation
+
+Re-seal a value with a replacement passphrase. The original sealed value is unchanged, so store
+the returned value in place of it after rotation succeeds:
+
+```rust
+let rotated = DefaultSealedBox::rotate_passphrase(
+    "old-passphrase",
+    "new-passphrase",
+    &sealed,
+)?;
+```
+
+For multi-recipient values, this replaces the matching passphrase and preserves other recipients.
+If the old passphrase is incorrect, rotation fails without producing a replacement.
+
+---
+
 ## Customization
 
 Create a custom `SealedBox` from types that implement the required traits:
@@ -144,7 +162,6 @@ let password = String::from_utf8_lossy(&decrypted);
 
 - ⚠️ Not intended for large data: encryption/decryption happens in memory.
 - ⚠️ Passphrase strength matters: weak passphrases are vulnerable to offline attacks.
-- ⚠️ No built-in passphrase rotation: re-seal values manually when you change the passphrase.
 - ⚠️ No additional authenticated data (AAD) support in the current API.
 - ⚠️ No streaming support.
 
