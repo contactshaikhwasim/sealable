@@ -46,7 +46,7 @@ Convenience alias:
 - 🔄 Algorithm agility through versioned payloads
 - 🛡️ Zeroized secret material via `zeroize`
 - 🔗 URL-safe output without padding
-- 📜 Minimal API: `encrypt(passphrase, plaintext)` and `decrypt(passphrase, sealed_string)`
+- 📜 Minimal API: `encrypt(passphrase, plaintext)`, `decrypt(passphrase, sealed_string)`, and `encrypt_for_recipients(passphrases, plaintext)`
 
 ---
 
@@ -76,6 +76,27 @@ fn main() -> Result<(), sealable::Error> {
     Ok(())
 }
 ```
+
+## Multiple recipients
+
+Encrypt once, then allow any recipient passphrase to open the same secret:
+
+```rust
+use sealable::prelude::*;
+
+let sealed = DefaultSealedBox::encrypt_for_recipients(
+    &["alice-passphrase", "bob-passphrase"],
+    b"shared secret",
+)?;
+
+let for_alice = DefaultSealedBox::decrypt("alice-passphrase", &sealed)?;
+let for_bob = DefaultSealedBox::decrypt("bob-passphrase", &sealed)?;
+assert_eq!(&*for_alice, b"shared secret");
+assert_eq!(&*for_bob, b"shared secret");
+```
+
+The payload contains a separate passphrase-derived wrapped key for each recipient, while the
+plaintext is encrypted once with a random data key.
 
 ---
 
@@ -125,7 +146,6 @@ let password = String::from_utf8_lossy(&decrypted);
 - ⚠️ Passphrase strength matters: weak passphrases are vulnerable to offline attacks.
 - ⚠️ No built-in passphrase rotation: re-seal values manually when you change the passphrase.
 - ⚠️ No additional authenticated data (AAD) support in the current API.
-- ⚠️ Designed for one passphrase / one secret, not multi-recipient encryption.
 - ⚠️ No streaming support.
 
 ---
