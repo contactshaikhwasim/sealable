@@ -15,6 +15,38 @@ pub trait Cipher {
     fn generate_nonce() -> Vec<u8>;
     fn encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error>;
     fn decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error>;
+
+    /// Encrypt with associated data. Custom ciphers should override this to support non-empty AAD.
+    fn encrypt_with_aad(
+        key: &[u8],
+        nonce: &[u8],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if aad.is_empty() {
+            Self::encrypt(key, nonce, plaintext)
+        } else {
+            Err(Error::Crypto(
+                "cipher does not support associated data".into(),
+            ))
+        }
+    }
+
+    /// Decrypt with associated data. Custom ciphers should override this to support non-empty AAD.
+    fn decrypt_with_aad(
+        key: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if aad.is_empty() {
+            Self::decrypt(key, nonce, ciphertext)
+        } else {
+            Err(Error::Crypto(
+                "cipher does not support associated data".into(),
+            ))
+        }
+    }
 }
 
 pub trait Codec {

@@ -46,7 +46,7 @@ Convenience alias:
 - 🔄 Algorithm agility through versioned payloads
 - 🛡️ Zeroized secret material via `zeroize`
 - 🔗 URL-safe output without padding
-- 📜 Minimal API: `encrypt(passphrase, plaintext)`, `decrypt(passphrase, sealed_string)`, and `encrypt_for_recipients(passphrases, plaintext)`
+- 📜 Minimal API: passphrase encryption, multi-recipient access, passphrase rotation, and authenticated associated data
 
 ---
 
@@ -56,7 +56,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-sealable = "0.1"
+sealable = "0.0.2"
 ```
 
 ---
@@ -97,6 +97,24 @@ assert_eq!(&*for_bob, b"shared secret");
 
 The payload contains a separate passphrase-derived wrapped key for each recipient, while the
 plaintext is encrypted once with a random data key.
+
+---
+
+## Additional authenticated data
+
+Bind a sealed value to external context, such as a record ID or configuration key. AAD is
+authenticated but is not encrypted or stored in the sealed string; provide the same bytes to
+decrypt:
+
+```rust
+let aad = b"account:42";
+let sealed = DefaultSealedBox::encrypt_with_aad("passphrase", b"secret", aad)?;
+let plaintext = DefaultSealedBox::decrypt_with_aad("passphrase", &sealed, aad)?;
+```
+
+Use `encrypt_for_recipients_with_aad` and `decrypt_with_aad` for multi-recipient values.
+Passphrase rotation with AAD is available through `rotate_passphrase_with_aad`. Custom ciphers
+must implement the AAD cipher methods to support non-empty associated data.
 
 ---
 
@@ -162,7 +180,6 @@ let password = String::from_utf8_lossy(&decrypted);
 
 - ⚠️ Not intended for large data: encryption/decryption happens in memory.
 - ⚠️ Passphrase strength matters: weak passphrases are vulnerable to offline attacks.
-- ⚠️ No additional authenticated data (AAD) support in the current API.
 - ⚠️ No streaming support.
 
 ---

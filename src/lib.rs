@@ -40,10 +40,48 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         E::encode(&payload)
     }
 
+    /// Encrypt a plaintext with associated data authenticated alongside it.
+    pub fn encrypt_with_aad(
+        passphrase: &str,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<String, Error> {
+        let salt = K::generate_salt();
+        let key = K::derive(passphrase, &salt)?;
+        let nonce = C::generate_nonce();
+        let ciphertext = C::encrypt_with_aad(&key, &nonce, plaintext, aad)?;
+
+        let mut payload = Vec::with_capacity(1 + salt.len() + nonce.len() + ciphertext.len());
+        payload.push(3u8);
+        payload.extend_from_slice(&salt);
+        payload.extend_from_slice(&nonce);
+        payload.extend_from_slice(&ciphertext);
+
+        E::encode(&payload)
+    }
+
     /// Encrypt a plaintext so that it can be opened with any of the supplied passphrases.
     pub fn encrypt_for_recipients<S: AsRef<str>>(
         passphrases: &[S],
         plaintext: &[u8],
+    ) -> Result<String, Error> {
+        Self::encrypt_for_recipients_version(passphrases, plaintext, &[], 2)
+    }
+
+    /// Encrypt a plaintext for multiple passphrases with authenticated associated data.
+    pub fn encrypt_for_recipients_with_aad<S: AsRef<str>>(
+        passphrases: &[S],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<String, Error> {
+        Self::encrypt_for_recipients_version(passphrases, plaintext, aad, 4)
+    }
+
+    fn encrypt_for_recipients_version<S: AsRef<str>>(
+        passphrases: &[S],
+        plaintext: &[u8],
+        aad: &[u8],
+        version: u8,
     ) -> Result<String, Error> {
         if passphrases.is_empty() {
             return Err(Error::InvalidFormat(
@@ -55,10 +93,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         rand::rngs::OsRng.fill_bytes(&mut data_key);
 
         let data_nonce = C::generate_nonce();
-        let ciphertext = C::encrypt(&data_key, &data_nonce, plaintext)?;
+        let ciphertext = C::encrypt_with_aad(&data_key, &data_nonce, plaintext, aad)?;
 
         let mut payload = Vec::new();
-        payload.push(2u8);
+        payload.push(version);
         payload.extend_from_slice(&(passphrases.len() as u32).to_le_bytes());
 
         for passphrase in passphrases {
@@ -97,18 +135,31 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
     }
 
     pub fn decrypt(passphrase: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+        Self::decrypt_with_aad(passphrase, sealed, &[])
+    }
+
+    /// Decrypt a value using the same associated data supplied during encryption.
+    pub fn decrypt_with_aad(
+        passphrase: &str,
+        sealed: &str,
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let payload = E::decode(sealed)?;
 
         if payload.is_empty() {
             return Err(Error::InvalidFormat("empty payload".into()));
         }
         let version = payload[0];
-        if version != 1 && version != 2 {
-            return Err(Error::UnsupportedVersion(version));
-        }
-
-        if version == 2 {
-            return Self::decrypt_multi(passphrase, &payload);
+        match version {
+            1 | 2 if !aad.is_empty() => {
+                return Err(Error::InvalidFormat(
+                    "payload was not encrypted with associated data".into(),
+                ));
+            }
+            2 => return Self::decrypt_multi(passphrase, &payload, aad),
+            4 => return Self::decrypt_multi(passphrase, &payload, aad),
+            1 | 3 => {}
+            other => return Err(Error::UnsupportedVersion(other)),
         }
 
         let salt_len = K::SALT_LEN;
@@ -123,7 +174,11 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         let ciphertext = &payload[total_needed..];
 
         let key = K::derive(passphrase, salt)?;
-        let plaintext = C::decrypt(&key, nonce, ciphertext)?;
+        let plaintext = if version == 3 {
+            C::decrypt_with_aad(&key, nonce, ciphertext, aad)?
+        } else {
+            C::decrypt(&key, nonce, ciphertext)?
+        };
         Ok(Zeroizing::new(plaintext))
     }
 
@@ -133,20 +188,33 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         new_passphrase: &str,
         sealed: &str,
     ) -> Result<String, Error> {
+        Self::rotate_passphrase_with_aad(old_passphrase, new_passphrase, sealed, &[])
+    }
+
+    /// Rotate a passphrase while preserving the associated data used to seal the value.
+    pub fn rotate_passphrase_with_aad(
+        old_passphrase: &str,
+        new_passphrase: &str,
+        sealed: &str,
+        aad: &[u8],
+    ) -> Result<String, Error> {
         let payload = E::decode(sealed)?;
         let version = *payload
             .first()
             .ok_or_else(|| Error::InvalidFormat("empty payload".into()))?;
 
         match version {
-            1 => {
-                let plaintext = Self::decrypt(old_passphrase, sealed)?;
-                Self::encrypt(new_passphrase, &plaintext)
+            1 | 3 => {
+                let plaintext = Self::decrypt_with_aad(old_passphrase, sealed, aad)?;
+                if version == 3 {
+                    Self::encrypt_with_aad(new_passphrase, &plaintext, aad)
+                } else {
+                    Self::encrypt(new_passphrase, &plaintext)
+                }
             }
-            2 => {
-                // Verify the encrypted data before modifying recipient key wraps.
-                let _plaintext = Self::decrypt(old_passphrase, sealed)?;
-                Self::rotate_multi_passphrase(old_passphrase, new_passphrase, &payload)
+            2 | 4 => {
+                let _plaintext = Self::decrypt_with_aad(old_passphrase, sealed, aad)?;
+                Self::rotate_multi_passphrase(old_passphrase, new_passphrase, &payload, version)
             }
             other => Err(Error::UnsupportedVersion(other)),
         }
@@ -156,6 +224,7 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         old_passphrase: &str,
         new_passphrase: &str,
         payload: &[u8],
+        version: u8,
     ) -> Result<String, Error> {
         if payload.len() < 5 {
             return Err(Error::InvalidFormat(
@@ -229,7 +298,7 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         }
 
         let mut rotated_payload = Vec::with_capacity(payload.len());
-        rotated_payload.push(2u8);
+        rotated_payload.push(version);
         rotated_payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for entry in entries {
             rotated_payload.extend_from_slice(&entry);
@@ -238,7 +307,11 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         E::encode(&rotated_payload)
     }
 
-    fn decrypt_multi(passphrase: &str, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn decrypt_multi(
+        passphrase: &str,
+        payload: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         if payload.len() < 1 + 4 {
             return Err(Error::InvalidFormat(
                 "multi-recipient header too short".into(),
@@ -292,7 +365,11 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         let data_nonce = &payload[offset..offset + C::NONCE_LEN];
         let ciphertext = &payload[offset + C::NONCE_LEN..];
 
-        let plaintext = C::decrypt(&data_key, data_nonce, ciphertext)?;
+        let plaintext = if payload[0] == 4 {
+            C::decrypt_with_aad(&data_key, data_nonce, ciphertext, aad)?
+        } else {
+            C::decrypt(&data_key, data_nonce, ciphertext)?
+        };
         Ok(Zeroizing::new(plaintext))
     }
 }
@@ -358,6 +435,57 @@ mod tests {
         );
         assert_eq!(
             &*DefaultSealedBox::decrypt("bob", &rotated).unwrap(),
+            b"shared secret"
+        );
+    }
+
+    #[test]
+    fn authenticates_associated_data_for_single_recipient() {
+        let aad = b"account:42";
+        let sealed = DefaultSealedBox::encrypt_with_aad("password", b"secret", aad).unwrap();
+
+        assert_eq!(
+            &*DefaultSealedBox::decrypt_with_aad("password", &sealed, aad).unwrap(),
+            b"secret"
+        );
+        assert!(DefaultSealedBox::decrypt_with_aad("password", &sealed, b"account:43").is_err());
+        assert!(DefaultSealedBox::decrypt("password", &sealed).is_err());
+
+        let rotated =
+            DefaultSealedBox::rotate_passphrase_with_aad("password", "new-password", &sealed, aad)
+                .unwrap();
+        assert_eq!(
+            &*DefaultSealedBox::decrypt_with_aad("new-password", &rotated, aad).unwrap(),
+            b"secret"
+        );
+        assert!(DefaultSealedBox::decrypt_with_aad("new-password", &rotated, b"").is_err());
+    }
+
+    #[test]
+    fn authenticates_associated_data_for_multiple_recipients_and_rotation() {
+        let aad = b"project:secrets";
+        let sealed = DefaultSealedBox::encrypt_for_recipients_with_aad(
+            &["alice", "bob"],
+            b"shared secret",
+            aad,
+        )
+        .unwrap();
+
+        assert_eq!(
+            &*DefaultSealedBox::decrypt_with_aad("bob", &sealed, aad).unwrap(),
+            b"shared secret"
+        );
+        assert!(DefaultSealedBox::decrypt_with_aad("bob", &sealed, b"wrong context").is_err());
+
+        let rotated =
+            DefaultSealedBox::rotate_passphrase_with_aad("alice", "alice-new", &sealed, aad)
+                .unwrap();
+        assert_eq!(
+            &*DefaultSealedBox::decrypt_with_aad("alice-new", &rotated, aad).unwrap(),
+            b"shared secret"
+        );
+        assert_eq!(
+            &*DefaultSealedBox::decrypt_with_aad("bob", &rotated, aad).unwrap(),
             b"shared secret"
         );
     }

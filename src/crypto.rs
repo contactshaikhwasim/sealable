@@ -1,6 +1,6 @@
 use crate::{traits::*, Error};
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
     Aes256Gcm as AesGcmInner, Nonce,
 };
 use argon2::{
@@ -58,20 +58,50 @@ impl Cipher for Aes256Gcm {
     }
 
     fn encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        Self::encrypt_with_aad(key, nonce, plaintext, &[])
+    }
+
+    fn encrypt_with_aad(
+        key: &[u8],
+        nonce: &[u8],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let cipher = AesGcmInner::new_from_slice(key)
             .map_err(|_| Error::Crypto("invalid key length".into()))?;
         let nonce = Nonce::from_slice(nonce);
         cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .map_err(|e| Error::Crypto(format!("encryption failed: {}", e)))
     }
 
     fn decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        Self::decrypt_with_aad(key, nonce, ciphertext, &[])
+    }
+
+    fn decrypt_with_aad(
+        key: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let cipher = AesGcmInner::new_from_slice(key)
             .map_err(|_| Error::Crypto("invalid key length".into()))?;
         let nonce = Nonce::from_slice(nonce);
         cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
             .map_err(|e| Error::Crypto(format!("decryption failed: {}", e)))
     }
 }
