@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 // ---------------------------------------------------------------------------
 // Argon2id key derivation
 // ---------------------------------------------------------------------------
+/// Argon2id passphrase-based key derivation with a random 16-byte salt.
 pub struct Argon2id;
 
 impl KeyDerivation for Argon2id {
@@ -46,6 +47,7 @@ impl KeyDerivation for Argon2id {
 // ---------------------------------------------------------------------------
 // AES-256-GCM cipher
 // ---------------------------------------------------------------------------
+/// AES-256-GCM authenticated encryption with 12-byte nonces.
 pub struct Aes256Gcm;
 
 impl Cipher for Aes256Gcm {
