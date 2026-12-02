@@ -1,3 +1,124 @@
+//! Encrypt small secrets into portable, versioned strings protected by passphrases.
+//!
+//! The default implementation combines Argon2id key derivation, AES-256-GCM
+//! authenticated encryption, and unpadded URL-safe Base64. Use the prelude's
+//! [`prelude::DefaultSealedBox`] alias to get this stack:
+//!
+//! ```rust
+//! use sealable::prelude::DefaultSealedBox;
+//!
+//! # fn main() -> Result<(), sealable::Error> {
+//! let sealed = DefaultSealedBox::encrypt("a strong passphrase", b"secret")?;
+//! let plaintext = DefaultSealedBox::decrypt("a strong passphrase", &sealed)?;
+//! assert_eq!(&*plaintext, b"secret");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Installation
+//!
+//! Add `sealable` to your dependencies:
+//!
+//! ```toml
+//! [dependencies]
+//! sealable = "0.0.2"
+//! ```
+//!
+//! ## Multiple recipients
+//!
+//! A single encrypted value can be opened by any passphrase in the recipient
+//! list. The plaintext is encrypted once with a random data key, and each
+//! passphrase protects a copy of that key:
+//!
+//! ```rust
+//! use sealable::prelude::DefaultSealedBox;
+//!
+//! # fn main() -> Result<(), sealable::Error> {
+//! let sealed =
+//!     DefaultSealedBox::encrypt_for_recipients(&["alice", "bob"], b"shared secret")?;
+//! let plaintext = DefaultSealedBox::decrypt("bob", &sealed)?;
+//! assert_eq!(&*plaintext, b"shared secret");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! An empty recipient list is rejected. [`SealedBox::encrypt_multi`] and
+//! [`SealedBox::encrypt_many`] are aliases for
+//! [`SealedBox::encrypt_for_recipients`].
+//!
+//! ## Authenticated associated data
+//!
+//! Bind ciphertext to external context, such as a record identifier. AAD is
+//! authenticated but is neither encrypted nor stored in the sealed string;
+//! decryption and passphrase rotation must receive the same bytes:
+//!
+//! ```rust
+//! use sealable::prelude::DefaultSealedBox;
+//!
+//! # fn main() -> Result<(), sealable::Error> {
+//! let context = b"account:42";
+//! let sealed =
+//!     DefaultSealedBox::encrypt_with_aad("passphrase", b"secret", context)?;
+//! let plaintext =
+//!     DefaultSealedBox::decrypt_with_aad("passphrase", &sealed, context)?;
+//! assert_eq!(&*plaintext, b"secret");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For multiple recipients, use
+//! [`SealedBox::encrypt_for_recipients_with_aad`] and
+//! [`SealedBox::decrypt_with_aad`]. Custom ciphers must implement the AAD
+//! methods to support non-empty AAD.
+//!
+//! ## Passphrase rotation
+//!
+//! [`SealedBox::rotate_passphrase`] returns a newly sealed value; it does not
+//! modify the original string. For multi-recipient values, the matching
+//! recipient is replaced and the other recipients remain able to decrypt.
+//! Use [`SealedBox::rotate_passphrase_with_aad`] for values encrypted with AAD.
+//! The old passphrase must be valid.
+//!
+//! ## Format and compatibility
+//!
+//! New values use format version 1 for single-passphrase encryption, version 2
+//! for multi-recipient encryption, version 3 for single-passphrase encryption
+//! with AAD, and version 4 for multi-recipient encryption with AAD. Decryption
+//! supports these versions; unrecognized versions return
+//! [`Error::UnsupportedVersion`]. Keep the same `SealedBox` component types
+//! when reading values: custom key derivation, cipher, or codec implementations
+//! may not be compatible with the defaults or with each other.
+//!
+//! The encoded string is opaque. Store it intact; do not rely on the internal
+//! byte layout as a public serialization format.
+//!
+//! ## Errors
+//!
+//! Operations return [`Result`] with [`Error`]. Unsupported version bytes,
+//! malformed payloads, cryptographic failures (including authentication
+//! failures and incorrect passphrases), and encoding failures are represented
+//! by distinct variants. Treat decryption errors as failure and do not use
+//! plaintext unless the operation succeeds.
+//!
+//! ## Security and scope
+//!
+//! - Choose a strong, unique passphrase. The sealed value can be attacked
+//!   offline by anyone who obtains it.
+//! - Keep passphrases separate from the sealed strings they protect, and use
+//!   authenticated data when the value must be bound to external context.
+//! - Encryption uses randomness, so encrypting identical inputs does not
+//!   produce a stable string. The value is not intended for large or streaming
+//!   data; it is processed in memory.
+//! - Decrypted bytes are returned in a zeroizing buffer. This cannot guarantee
+//!   that every copy of sensitive data elsewhere in the application is erased.
+//! - The crate provides cryptographic building blocks, not passphrase storage,
+//!   access control, backups, or key recovery.
+//!
+//! The default components are [`crypto::Argon2id`], [`crypto::Aes256Gcm`], and
+//! [`codec::Base64Url`]. Replace them by supplying types that implement
+//! [`traits::KeyDerivation`], [`traits::Cipher`], and [`traits::Codec`].
+
+/// Commonly used default components and their [`prelude::DefaultSealedBox`] alias.
 pub mod prelude {
     pub use super::{
         codec::Base64Url,
@@ -5,6 +126,7 @@ pub mod prelude {
         SealedBox,
     };
 
+    /// A sealed box using Argon2id, AES-256-GCM, and unpadded URL-safe Base64.
     pub type DefaultSealedBox = SealedBox<Aes256Gcm, Argon2id, Base64Url>;
 }
 
@@ -19,11 +141,20 @@ use rand::RngCore;
 use traits::{Cipher, Codec, KeyDerivation};
 use zeroize::Zeroizing;
 
+/// Encrypts and decrypts passphrase-protected values using pluggable components.
+///
+/// `C` is a [`Cipher`], `K` a [`KeyDerivation`] implementation, and `E` a
+/// [`Codec`]. For the recommended built-in combination, use
+/// [`prelude::DefaultSealedBox`].
 pub struct SealedBox<C, K, E> {
     _phantom: std::marker::PhantomData<(C, K, E)>,
 }
 
 impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
+    /// Encrypts `plaintext` with a passphrase and returns its encoded sealed value.
+    ///
+    /// Each call generates a fresh salt and nonce. The returned string is
+    /// self-contained and can be stored alongside application data.
     pub fn encrypt(passphrase: &str, plaintext: &[u8]) -> Result<String, Error> {
         let salt = K::generate_salt();
         let key = K::derive(passphrase, &salt)?;
@@ -40,7 +171,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         E::encode(&payload)
     }
 
-    /// Encrypt a plaintext with associated data authenticated alongside it.
+    /// Encrypts `plaintext`, authenticating `aad` without storing or encrypting it.
+    ///
+    /// Decryption must supply exactly the same AAD using
+    /// [`Self::decrypt_with_aad`].
     pub fn encrypt_with_aad(
         passphrase: &str,
         plaintext: &[u8],
@@ -60,7 +194,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         E::encode(&payload)
     }
 
-    /// Encrypt a plaintext so that it can be opened with any of the supplied passphrases.
+    /// Encrypts `plaintext` for any one of the supplied passphrases.
+    ///
+    /// The plaintext is encrypted once with a random data key; each recipient
+    /// passphrase is used to wrap that key. At least one passphrase is required.
     pub fn encrypt_for_recipients<S: AsRef<str>>(
         passphrases: &[S],
         plaintext: &[u8],
@@ -68,7 +205,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Self::encrypt_for_recipients_version(passphrases, plaintext, &[], 2)
     }
 
-    /// Encrypt a plaintext for multiple passphrases with authenticated associated data.
+    /// Encrypts for multiple passphrases and authenticates external `aad`.
+    ///
+    /// As with [`Self::encrypt_for_recipients`], at least one recipient is
+    /// required. The same AAD must be supplied when decrypting.
     pub fn encrypt_for_recipients_with_aad<S: AsRef<str>>(
         passphrases: &[S],
         plaintext: &[u8],
@@ -118,7 +258,7 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         E::encode(&payload)
     }
 
-    /// Alias for [`SealedBox::encrypt_for_recipients`].
+    /// Alias for [`Self::encrypt_for_recipients`].
     pub fn encrypt_multi<S: AsRef<str>>(
         passphrases: &[S],
         plaintext: &[u8],
@@ -126,7 +266,7 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Self::encrypt_for_recipients(passphrases, plaintext)
     }
 
-    /// Alias for [`SealedBox::encrypt_for_recipients`].
+    /// Alias for [`Self::encrypt_for_recipients`].
     pub fn encrypt_many<S: AsRef<str>>(
         passphrases: &[S],
         plaintext: &[u8],
@@ -134,11 +274,17 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Self::encrypt_for_recipients(passphrases, plaintext)
     }
 
+    /// Decrypts a sealed value with `passphrase`.
+    ///
+    /// The plaintext is returned as a zeroizing byte buffer. Values encrypted
+    /// with non-empty AAD require [`Self::decrypt_with_aad`] instead.
     pub fn decrypt(passphrase: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
         Self::decrypt_with_aad(passphrase, sealed, &[])
     }
 
-    /// Decrypt a value using the same associated data supplied during encryption.
+    /// Decrypts a sealed value using the same associated data supplied at encryption.
+    ///
+    /// Returns an error if the passphrase, AAD, encoding, or payload is invalid.
     pub fn decrypt_with_aad(
         passphrase: &str,
         sealed: &str,
@@ -182,7 +328,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Ok(Zeroizing::new(plaintext))
     }
 
-    /// Re-seal a value with a new passphrase, preserving other recipients when present.
+    /// Re-seals a value with a new passphrase, preserving other recipients when present.
+    ///
+    /// The original sealed string is unchanged. For values encrypted with
+    /// non-empty AAD, use [`Self::rotate_passphrase_with_aad`].
     pub fn rotate_passphrase(
         old_passphrase: &str,
         new_passphrase: &str,
@@ -191,7 +340,10 @@ impl<C: Cipher, K: KeyDerivation, E: Codec> SealedBox<C, K, E> {
         Self::rotate_passphrase_with_aad(old_passphrase, new_passphrase, sealed, &[])
     }
 
-    /// Rotate a passphrase while preserving the associated data used to seal the value.
+    /// Rotates a passphrase while preserving the associated data used to seal the value.
+    ///
+    /// For multi-recipient values, replaces the matching recipient and preserves
+    /// the other recipients. The original sealed string is unchanged.
     pub fn rotate_passphrase_with_aad(
         old_passphrase: &str,
         new_passphrase: &str,

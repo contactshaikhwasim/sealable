@@ -1,6 +1,7 @@
 use crate::{traits::Codec, Error};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
+/// Unpadded URL-safe Base64 codec used by [`crate::prelude::DefaultSealedBox`].
 pub struct Base64Url;
 
 impl Codec for Base64Url {

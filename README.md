@@ -36,6 +36,9 @@ Convenience alias:
 
 - `sealable::prelude::DefaultSealedBox`
 
+Decryption returns `Zeroizing<Vec<u8>>`; use it as bytes or explicitly convert
+it to text when the plaintext is known to be UTF-8.
+
 ---
 
 ## Features
@@ -44,7 +47,7 @@ Convenience alias:
 - 🧩 Pluggable backends via `KeyDerivation`, `Cipher`, and `Codec`
 - 📦 Self-contained sealed strings with version, salt, nonce, and ciphertext
 - 🔄 Algorithm agility through versioned payloads
-- 🛡️ Zeroized secret material via `zeroize`
+- 🛡️ Zeroizing buffers for derived keys and decrypted plaintext
 - 🔗 URL-safe output without padding
 - 📜 Minimal API: passphrase encryption, multi-recipient access, passphrase rotation, and authenticated associated data
 
@@ -133,6 +136,7 @@ let rotated = DefaultSealedBox::rotate_passphrase(
 
 For multi-recipient values, this replaces the matching passphrase and preserves other recipients.
 If the old passphrase is incorrect, rotation fails without producing a replacement.
+If the value was encrypted with AAD, use `rotate_passphrase_with_aad` and supply the original AAD.
 
 ---
 
@@ -176,24 +180,43 @@ let password = String::from_utf8_lossy(&decrypted);
 
 ---
 
-## Limitations
+## Format and compatibility
+
+New values use format version 1 for single-passphrase encryption, version 2 for
+multi-recipient encryption, version 3 for single-passphrase encryption with AAD,
+and version 4 for multi-recipient encryption with AAD. Decryption supports all
+four versions and reports unknown versions as `UnsupportedVersion`.
+
+Treat sealed strings as opaque values and store them intact. Keep the same
+`SealedBox` component types when decrypting: custom key derivation, cipher, or
+codec implementations may not be compatible with the defaults or with each
+other. Changing component parameters, such as salt or nonce lengths, can make
+previous values unreadable.
+
+## Limitations and security
 
 - ⚠️ Not intended for large data: encryption/decryption happens in memory.
 - ⚠️ Passphrase strength matters: weak passphrases are vulnerable to offline attacks.
 - ⚠️ No streaming support.
+- Keep passphrases separate from sealed values. Use AAD to bind a value to
+  external context such as a record ID.
+- Decrypted bytes are returned in a zeroizing buffer, but this cannot ensure
+  every copy held elsewhere in an application is erased.
+- The crate does not provide passphrase storage, access control, backups, or
+  key recovery.
 
 ---
 
 ## Error handling
 
-`sealable::Error` includes:
+Operations return `Result<_, sealable::Error>`. The error variants are:
 
 - `UnsupportedVersion`
-- `InvalidFormat`
-- `Crypto`
-- `Encoding`
+- `InvalidFormat` — malformed payload or incompatible component layout
+- `Crypto` — cryptographic or authentication failure, including a wrong passphrase
+- `Encoding` — the sealed string could not be decoded
 
-Handle errors with standard Rust `Result`.
+Treat any decryption error as failure; only use plaintext after decryption succeeds.
 
 ---
 
