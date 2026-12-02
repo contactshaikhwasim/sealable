@@ -1,6 +1,6 @@
 [package]
 name = "sealable"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "Pluggable password-to-sealed-string encryption for secrets"
 license = "MIT OR Apache-2.0"
